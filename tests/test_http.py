@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import threading
 import time
@@ -35,6 +36,18 @@ class HttpTests(unittest.TestCase):
                 return job
             time.sleep(0.2)
         raise AssertionError(f"job {job_id} 超时未结束")
+
+    def _wait_cleanup(self, job_id: str, timeout: float = 120) -> dict:
+        client = self.app.test_client()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = client.get(f"/api/jobs/{job_id}").get_json()
+            cleanup = job.get("cleanup") or {}
+            if job["status"] in ("done", "failed") and \
+                    cleanup.get("status") in ("done", "failed"):
+                return job
+            time.sleep(0.1)
+        raise AssertionError(f"job {job_id} 回收超时未结束")
 
     def test_index_and_health(self) -> None:
         client = self.app.test_client()
@@ -157,6 +170,106 @@ class HttpTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(resp.status_code, 400)
+
+    def test_cleanup_status_is_polled_and_sheet_survives_reclaim(self) -> None:
+        client = self.app.test_client()
+        with open(self.manifest["batch_a"], "rb") as fh:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_a": (fh, "batch_a.zip")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 201)
+        job_id = resp.get_json()["jobs"]["a"]["id"]
+
+        job = self._wait_cleanup(job_id)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["cleanup"]["status"], "done", job["cleanup"])
+        self.assertEqual(job["cleanup"]["label"], "回收完成")
+        self.assertEqual(job["cleanup"]["remaining"], [])
+        self.assertEqual(job["cleanup"]["error"], None)
+
+        # 回收后原链接仍能预览与下载样张。
+        preview = client.get(job["sheet_url"])
+        self.assertEqual(preview.status_code, 200)
+        self.assertTrue(preview.data.startswith(b"\x89PNG\r\n\x1a\n"))
+        preview.close()
+        dl = client.get(f"/api/jobs/{job_id}/sheet?dl=1")
+        self.assertEqual(dl.status_code, 200)
+        dl.close()
+
+        # 未失败 / 未结束的批次不能点重试；对已回收完成的批次重试是幂等的。
+        early = client.post("/api/jobs/nope/cleanup")
+        self.assertEqual(early.status_code, 404)
+        again = client.post(f"/api/jobs/{job_id}/cleanup")
+        self.assertEqual(again.status_code, 202)
+        final = self._wait_cleanup(job_id)
+        self.assertEqual(final["cleanup"]["status"], "done")
+        self.assertEqual(final["cleanup"]["remaining"], [])
+
+    def test_retry_cleanup_rejects_running_batch(self) -> None:
+        client = self.app.test_client()
+        with open(self.manifest["batch_a"], "rb") as fh:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_a": (fh, "batch_a.zip")},
+                content_type="multipart/form-data",
+            )
+        job_id = resp.get_json()["jobs"]["a"]["id"]
+        retry = client.post(f"/api/jobs/{job_id}/cleanup")
+        self.assertEqual(retry.status_code, 409, retry.data)
+        self.assertIn("尚未结束", retry.get_json()["error"])
+        self._wait_cleanup(job_id)
+
+    def test_failed_cleanup_is_reported_with_remaining_and_can_retry(self) -> None:
+        client = self.app.test_client()
+        with open(self.manifest["batch_b"], "rb") as fh:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_b": (fh, "batch_b.zip")},
+                content_type="multipart/form-data",
+            )
+        job_id = resp.get_json()["jobs"]["b"]["id"]
+        job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "done")
+        manager = self.app.extensions["job_manager"]
+        job_obj = manager.get(job_id)
+
+        # 等常规回收结束（done），再人为把缩图目录设成不可删除，
+        # 点重试制造一次清理失败，检查页面可见的失败原因与剩余清单。
+        self._wait_cleanup(job_id)
+        job_obj.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        (job_obj.thumbs_dir / "leftover.jpg").write_bytes(b"x")
+        os.chmod(job_obj.thumbs_dir, 0o500)
+        try:
+            retry = client.post(f"/api/jobs/{job_id}/cleanup")
+            self.assertEqual(retry.status_code, 202)
+            deadline = time.time() + 10
+            failed = None
+            while time.time() < deadline:
+                state = client.get(f"/api/jobs/{job_id}").get_json()
+                if state["cleanup"]["status"] == "failed":
+                    failed = state
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(failed, "应能看到清理失败状态")
+            self.assertEqual(failed["status"], "done", "批次结果不受清理失败影响")
+            self.assertTrue(failed["cleanup"]["error"])
+            self.assertIn("thumbs/leftover.jpg", failed["cleanup"]["remaining"])
+            self.assertTrue(failed["cleanup"]["retryable"])
+        finally:
+            os.chmod(job_obj.thumbs_dir, 0o700)
+
+        # 根因解除后重试，剩余文件清除，批次仍为 done 且样张可下载。
+        retry = client.post(f"/api/jobs/{job_id}/cleanup")
+        self.assertEqual(retry.status_code, 202)
+        final = self._wait_cleanup(job_id)
+        self.assertEqual(final["cleanup"]["status"], "done")
+        self.assertEqual(final["cleanup"]["remaining"], [])
+        self.assertIsNone(final["cleanup"]["error"])
+        sheet = client.get(f"/api/jobs/{job_id}/sheet")
+        self.assertEqual(sheet.status_code, 200)
+        sheet.close()
 
     def test_invalid_zip_upload_is_reported_through_polling(self) -> None:
         client = self.app.test_client()

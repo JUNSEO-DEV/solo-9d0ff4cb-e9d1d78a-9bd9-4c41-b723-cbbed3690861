@@ -6,6 +6,7 @@
 - ``GET  /api/jobs``         全部批次状态（轮询）；
 - ``GET  /api/jobs/<id>``    单个批次状态；
 - ``GET  /api/jobs/<id>/sheet``  下载/预览该批样张 PNG（``?dl=1`` 强制附件下载）；
+- ``POST /api/jobs/<id>/cleanup`` 值班员重试清理该批剩余工作文件；
 - ``GET  /api/health``       健康检查与工位占用。
 """
 
@@ -85,6 +86,7 @@ def create_app(data_dir: str | Path | None = None,
         job = manager.get(job_id)
         if job is None:
             return jsonify(error="批次不存在"), 404
+        # 回收只删工作文件，样张保留；这里仅检查样张本身是否存在。
         if job.status != "done" or not job.sheet_path.is_file():
             return jsonify(error="样张尚未生成或该批未出样张"), 409
         as_attachment = request.args.get("dl") == "1"
@@ -96,6 +98,17 @@ def create_app(data_dir: str | Path | None = None,
             download_name=download_name,
             max_age=0,
         )
+
+    @app.post("/api/jobs/<job_id>/cleanup")
+    def retry_cleanup(job_id: str) -> Any:
+        job = manager.get(job_id)
+        if job is None:
+            return jsonify(error="批次不存在"), 404
+        try:
+            manager.retry_cleanup(job_id)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 409
+        return jsonify(job=job.to_dict()), 202
 
     @app.errorhandler(413)
     def too_large(_error: Any) -> Any:

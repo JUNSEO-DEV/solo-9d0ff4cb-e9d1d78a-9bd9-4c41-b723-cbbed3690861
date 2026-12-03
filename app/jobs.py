@@ -12,23 +12,38 @@
 
 两个批次的编排线程各自投递任务，全部汇入只有 2 个工位的 :class:`StationPool`，
 因此两批并行派出的任务共享工位、都能跑完；失败批次不影响另一批。
+
+批次一进入 done/failed 终态就安排回收：由独立的回收线程（不占工位、不阻塞
+其它批次）删除该批的上传 ZIP、解包目录与缩图；删除前先取消未开工的工位任务、
+等已开工任务做完，确认没有任务还会读写这些文件后再删。样张 PNG 保留在批次
+目录根部，原预览/下载链接继续可用。删除出错时批次结果和原报错保持不动，
+页面显示清理失败原因与剩余文件，并允许值班员只重试剩余部分。
 """
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 import uuid
 import zipfile
-from concurrent.futures import as_completed
+from concurrent.futures import Future, as_completed, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import imaging
+from .cleanup import delete_work_files, remaining_work_files
 from .pool import StationPool
 
 TERMINAL_STATUSES = {"done", "failed"}
+
+CLEANUP_LABELS = {
+    "pending": "待回收",
+    "running": "回收中",
+    "done": "回收完成",
+    "failed": "清理失败",
+}
 
 STAGE_LABELS = {
     "queued": "排队中",
@@ -74,6 +89,18 @@ class Job:
         self.events: list[dict[str, str]] = []
         self.sheet_url: str | None = None
 
+        # 回收状态：pending（终态后排队）→ running → done / failed（可重试）。
+        self.cleanup_status = "idle"  # idle | pending | running | done | failed
+        self.cleanup_error: str | None = None
+        self.cleanup_remaining: list[str] = []
+        self.cleanup_deleted_bytes = 0
+        self.cleanup_started_at: float | None = None
+        self.cleanup_finished_at: float | None = None
+        self.cleanup_attempts = 0
+        self.cleanup_waiting_for_tasks = 0
+        # 本批已投递但尚未完成的工位任务；回收前要确认它们不会再读写工作文件。
+        self.pending_futures: set[Future] = set()
+
     def add_event(self, message: str, level: str = "info") -> None:
         event = {
             "t": datetime.now().strftime("%H:%M:%S"),
@@ -105,6 +132,18 @@ class Job:
 
     def to_dict(self) -> dict[str, Any]:
         with self.lock:
+            cleanup = {
+                "status": self.cleanup_status,
+                "label": CLEANUP_LABELS.get(self.cleanup_status, self.cleanup_status),
+                "error": self.cleanup_error,
+                "remaining": list(self.cleanup_remaining),
+                "deleted_bytes": self.cleanup_deleted_bytes,
+                "attempts": self.cleanup_attempts,
+                "waiting_for_tasks": self.cleanup_waiting_for_tasks,
+                "started_at": self.cleanup_started_at,
+                "finished_at": self.cleanup_finished_at,
+                "retryable": self.cleanup_status == "failed",
+            }
             return {
                 "id": self.id,
                 "slot": self.slot,
@@ -132,6 +171,7 @@ class Job:
                 ],
                 "events": list(self.events[-12:]),
                 "sheet_url": self.sheet_url,
+                "cleanup": cleanup,
             }
 
 
@@ -166,6 +206,12 @@ class JobManager:
         self.pool = StationPool(stations=stations, name_prefix="工位")
         self._jobs: dict[str, Job] = {}
         self._jobs_lock = threading.RLock()
+        # 回收由独立的单线程串行执行：不占两个工位，也不阻塞其它批次的提交/渲染。
+        self._cleanup_queue: "queue.Queue[str | None]" = queue.Queue()
+        self._cleanup_closed = False
+        self._cleanup_thread = threading.Thread(
+            target=self._cleanup_loop, name="batch-cleanup", daemon=True)
+        self._cleanup_thread.start()
 
     # -- 生命周期 -----------------------------------------------------------
 
@@ -198,25 +244,170 @@ class JobManager:
 
     def wait_job(self, job_id: str, timeout: float = 120.0,
                  poll: float = 0.05) -> Job:
+        return self._wait_for(job_id, lambda job: job.status in TERMINAL_STATUSES,
+                              timeout, poll)
+
+    def wait_cleanup(self, job_id: str, timeout: float = 120.0,
+                     poll: float = 0.05) -> Job:
+        """等回收结束；批次仍在 processing 时先等它到终态。"""
+        return self._wait_for(
+            job_id,
+            lambda job: job.status in TERMINAL_STATUSES
+            and job.cleanup_status in ("done", "failed"),
+            timeout, poll,
+        )
+
+    def _wait_for(self, job_id: str, predicate: Any,
+                  timeout: float, poll: float) -> Job:
         deadline = time.time() + timeout
         while time.time() < deadline:
             job = self.get(job_id)
-            if job is not None and job.status in TERMINAL_STATUSES:
-                return job
+            if job is not None:
+                with job.lock:
+                    if predicate(job):
+                        return job
             time.sleep(poll)
         raise TimeoutError(f"批次 {job_id} 在 {timeout}s 内未结束")
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float = 10.0) -> None:
+        """停回收线程与工位池；仍在跑的回收最多等 ``timeout`` 秒。"""
+        self._cleanup_closed = True
+        self._cleanup_queue.put(None)
+        self._cleanup_thread.join(timeout=timeout)
         self.pool.shutdown()
+
+    # -- 回收 ---------------------------------------------------------------
+
+    def _enter_terminal(self, job: Job, status: str, error: str | None = None) -> None:
+        """把批次切到 done/failed，并安排回收工作文件。"""
+        with job.lock:
+            job.status = status
+            job.stage = status
+            job.error = error[:500] if error else None
+            job.cleanup_status = "pending"
+        self._cleanup_queue.put(job.id)
+
+    def retry_cleanup(self, job_id: str) -> Job | None:
+        """值班员重试：只重新删除仍是剩余项的工作文件。"""
+        job = self.get(job_id)
+        if job is None:
+            return None
+        with job.lock:
+            if job.status not in TERMINAL_STATUSES:
+                raise ValueError("批次尚未结束，不能清理")
+            if job.cleanup_status in ("pending", "running"):
+                raise ValueError("该批正在回收")
+            job.cleanup_status = "pending"
+            job.cleanup_error = None
+        job.add_event("值班员请求重试清理剩余文件")
+        self._cleanup_queue.put(job.id)
+        return job
+
+    def _cleanup_loop(self) -> None:
+        while True:
+            job_id = self._cleanup_queue.get()
+            try:
+                if job_id is None:
+                    return
+                job = self.get(job_id)
+                if job is not None:
+                    self._cleanup_job(job)
+            finally:
+                self._cleanup_queue.task_done()
+
+    def _wait_for_inflight(self, job: Job, timeout: float = 30.0) -> int:
+        """先取消未开工的工位任务，再等已开工任务结束。
+
+        返回仍未能确认结束的任务数（正常应为 0）。缩图任务全部投递完毕后，
+        编排线程只在等结果；批次失败提前返回时，队列里未开工的任务可被取消，
+        工位不会再执行它们，因此不会在回收期间重新写文件。
+        """
+        with job.lock:
+            futures = [f for f in job.pending_futures if not f.done()]
+            if futures:
+                job.cleanup_waiting_for_tasks = len(futures)
+        if not futures:
+            job.cleanup_waiting_for_tasks = 0
+            return 0
+        for future in futures:
+            future.cancel()  # 已开工的无法取消，返回 False 也无妨
+        done, not_done = wait(futures, timeout=timeout)
+        with job.lock:
+            job.pending_futures -= set(done)
+            waiting = len(not_done)
+            job.cleanup_waiting_for_tasks = waiting
+        return waiting
+
+    def _cleanup_job(self, job: Job) -> None:
+        with job.lock:
+            if job.cleanup_status in ("done", "running"):
+                return
+            if job.status not in TERMINAL_STATUSES:
+                return
+            job.cleanup_status = "running"
+            job.cleanup_started_at = time.time()
+            job.cleanup_finished_at = None
+            job.cleanup_attempts += 1
+            job.cleanup_error = None
+        waiting = self._wait_for_inflight(job)
+        if waiting:
+            # 有界等待超时仍不确认结束：宁可保留文件，也不误删正在写入的数据。
+            with job.lock:
+                job.cleanup_status = "failed"
+                job.cleanup_error = f"仍有 {waiting} 个工位任务未结束，为避免误删已暂缓清理"
+                job.cleanup_remaining = remaining_work_files(job)
+                job.cleanup_finished_at = time.time()
+            job.add_event(job.cleanup_error, level="error")
+            return
+
+        result = delete_work_files(job)
+        with job.lock:
+            job.cleanup_remaining = list(result.remaining)
+            job.cleanup_deleted_bytes += result.deleted_bytes
+            job.cleanup_finished_at = time.time()
+            job.cleanup_waiting_for_tasks = 0
+            if result.ok:
+                job.cleanup_status = "done"
+                job.cleanup_error = None
+            else:
+                job.cleanup_status = "failed"
+                job.cleanup_error = "；".join(result.errors)[:500] or "仍有文件未能删除"
+            cleanup_status = job.cleanup_status
+            cleanup_error = job.cleanup_error
+            remaining = len(job.cleanup_remaining)
+        if cleanup_status == "done":
+            job.add_event(
+                f"工作文件回收完成：释放 {result.deleted_bytes / 1024 / 1024:.2f} MB，"
+                f"样张保留可预览/下载"
+            )
+        else:
+            job.add_event(
+                f"清理失败（剩余 {remaining} 项）：{cleanup_error}",
+                level="error",
+            )
 
     # -- 编排 ---------------------------------------------------------------
 
     def _fail(self, job: Job, message: str) -> None:
-        with job.lock:
-            job.status = "failed"
-            job.stage = "failed"
-            job.error = message[:500]
         job.add_event(f"批次失败：{message}", level="error")
+        self._enter_terminal(job, "failed", message)
+
+    def _submit_job_task(self, job: Job, fn: Any, *args: Any, **kwargs: Any) -> Future:
+        """投递工位任务并登记到批次，回收前据此确认没有任务仍在读写文件。"""
+        future = self.pool.submit(fn, *args, **kwargs)
+        with job.lock:
+            # 任务可能在拿到锁之前就已结束（回调先跑），这里补一次清理。
+            if future.done():
+                job.pending_futures.discard(future)
+            else:
+                job.pending_futures.add(future)
+                future.add_done_callback(lambda f: self._forget_future(job, f))
+        return future
+
+    @staticmethod
+    def _forget_future(job: Job, future: Future) -> None:
+        with job.lock:
+            job.pending_futures.discard(future)
 
     def _run_batch(self, job: Job) -> None:
         try:
@@ -232,7 +423,8 @@ class JobManager:
         # 1) 展开批次外层 ZIP（工位任务）。
         job.set_stage("expanding_batch")
         job.add_event("ZIP 校验通过，外层包送往工位展开")
-        self.pool.submit(imaging.safe_extract_zip, job.input_zip, job.outer_dir).result()
+        self._submit_job_task(
+            job, imaging.safe_extract_zip, job.input_zip, job.outer_dir).result()
 
         subzips = imaging.discover_subzips(job.outer_dir)
 
@@ -259,8 +451,8 @@ class JobManager:
                 key = f"v{index}"
                 volume = job.add_volume(volume_name, key)
                 dest = job.volumes_dir / key
-                future = self.pool.submit(
-                    imaging.expand_volume_zip, subzip_path, dest)
+                future = self._submit_job_task(
+                    job, imaging.expand_volume_zip, subzip_path, dest)
                 volume_futures[future] = volume
 
             thumb_futures = []
@@ -332,7 +524,8 @@ class JobManager:
             }
             for volume in job.volumes
         ]
-        self.pool.submit(
+        self._submit_job_task(
+            job,
             imaging.compose_sheet,
             batch_name=Path(job.original_name).stem,
             volumes=plan,
@@ -340,10 +533,9 @@ class JobManager:
         ).result()
 
         job.sheet_url = f"/api/jobs/{job.id}/sheet"
-        with job.lock:
-            job.status = "done"
-            job.stage = "done"
         job.add_event("样张 PNG 已生成，可在页面下载")
+        # 一进入 done 就安排回收工作文件；样张本身保留在批次目录根部。
+        self._enter_terminal(job, "done")
 
     def _dispatch_volume_pages(
         self, job: Job, volume: dict[str, Any]
@@ -352,7 +544,8 @@ class JobManager:
         dispatched: list[tuple[Any, dict[str, Any], dict[str, str]]] = []
         for index, page in enumerate(volume["pages"]):
             thumb_path = job.thumbs_dir / f"{volume['key']}_{index:04d}.jpg"
-            future = self.pool.submit(
+            future = self._submit_job_task(
+                job,
                 render_page_task,
                 page["path"],
                 str(thumb_path),

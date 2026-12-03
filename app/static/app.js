@@ -165,6 +165,21 @@
     const batchError = h("p", "batch-error");
     batchError.hidden = true;
 
+    // 回收状态：终态后展示；清理失败时列出剩余文件并允许值班员重试。
+    const cleanupPanel = h("div", "cleanup-panel");
+    const cleanupHead = h("div", "cleanup-head");
+    const cleanupPill = h("span", "cleanup-pill");
+    const cleanupText = h("span", "cleanup-text");
+    cleanupHead.append(cleanupPill, cleanupText);
+    const cleanupError = h("p", "cleanup-error");
+    cleanupError.hidden = true;
+    const cleanupRemaining = h("ul", "cleanup-remaining");
+    const retryBtn = h("button", "btn btn-retry", "↻ 重试清理剩余文件");
+    retryBtn.type = "button";
+    retryBtn.hidden = true;
+    cleanupPanel.append(cleanupHead, cleanupError, cleanupRemaining, retryBtn);
+    cleanupPanel.hidden = true;
+
     const sheetBlock = h("div", "sheet-block");
     sheetBlock.hidden = true;
     const sheetActions = h("div", "sheet-actions");
@@ -182,14 +197,74 @@
 
     const log = h("ul", "event-log");
 
-    card.append(head, stageLine, track, stats, volumeList, errorPanel, batchError, sheetBlock, log);
+    card.append(head, stageLine, track, stats, volumeList, errorPanel, batchError,
+                cleanupPanel, sheetBlock, log);
     card._refs = {
       statusPill, spinner, stageText, bar, pagesStat, volStat,
       volumeList, errorPanel, failedList, batchError, sheetBlock,
       dlBtn, openBtn, img, log,
+      cleanupPanel, cleanupPill, cleanupText, cleanupError,
+      cleanupRemaining, retryBtn,
     };
     cards.set(job.id, card);
     return card;
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let value = bytes;
+    let i = 0;
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i += 1; }
+    return value.toFixed(i === 0 ? 0 : 2) + " " + units[i];
+  }
+
+  function renderCleanup(refs, job, card) {
+    const cleanup = job.cleanup || {};
+    const status = cleanup.status || "idle";
+    const terminal = job.status === "done" || job.status === "failed";
+    if (status === "idle" || (!terminal && status !== "pending")) {
+      refs.cleanupPanel.hidden = true;
+      return;
+    }
+    refs.cleanupPanel.hidden = false;
+    refs.cleanupPanel.className = "cleanup-panel cleanup-" + status;
+
+    refs.cleanupPill.className = "cleanup-pill " + status;
+    refs.cleanupPill.textContent = cleanup.label || status;
+
+    let text = "";
+    if (status === "pending") {
+      text = "批次已结束，等待回收上传 ZIP、解包文件与缩图";
+    } else if (status === "running") {
+      text = cleanup.waiting_for_tasks
+        ? "等待 " + cleanup.waiting_for_tasks + " 个已派工任务结束，确认不会再写文件后回收"
+        : "正在删除上传 ZIP、解包文件与缩图，样张保留";
+    } else if (status === "done") {
+      text = "工作文件已回收，释放 " + formatBytes(cleanup.deleted_bytes) +
+        "；样张仍可用原链接预览和下载";
+    } else if (status === "failed") {
+      text = "清理失败" + (cleanup.attempts ? "（第 " + cleanup.attempts + " 次尝试）" : "") +
+        "；批次结果与样张保留，可重试清理剩余文件";
+    }
+    refs.cleanupText.textContent = text;
+
+    if (status === "failed") {
+      refs.cleanupError.hidden = !cleanup.error;
+      refs.cleanupError.textContent = cleanup.error ? "✖ " + cleanup.error : "";
+      refs.cleanupRemaining.innerHTML = "";
+      (cleanup.remaining || []).forEach((path) => {
+        refs.cleanupRemaining.appendChild(h("li", "", path));
+      });
+      refs.cleanupRemaining.hidden = (cleanup.remaining || []).length === 0;
+      refs.retryBtn.hidden = false;
+    } else {
+      refs.cleanupError.hidden = true;
+      refs.cleanupRemaining.hidden = true;
+      refs.cleanupRemaining.innerHTML = "";
+      refs.retryBtn.hidden = true;
+    }
+    refs.retryBtn.disabled = !!card._cleanupBusy;
   }
 
   function renderCard(job) {
@@ -266,6 +341,8 @@
       r.batchError.textContent = "";
     }
 
+    renderCleanup(r, job, card);
+
     // 样张
     if (job.status === "done" && job.sheet_url) {
       r.sheetBlock.hidden = false;
@@ -292,8 +369,7 @@
   }
 
   // ---------- 轮询 ----------
-  async function refreshJobs() {
-    let data;
+  async function refreshJobs() {    let data;
     try {
       const resp = await fetch("/api/jobs", { cache: "no-store" });
       data = await resp.json();
@@ -340,8 +416,34 @@
     if (e.target.classList && e.target.classList.contains("sheet-preview")) {
       lightImg.src = e.target.src;
       lightbox.classList.add("open");
+      return;
+    }
+    if (e.target.classList && e.target.classList.contains("btn-retry")) {
+      retryCleanup(e.target);
     }
   });
+
+  async function retryCleanup(button) {
+    const card = button.closest(".job-card");
+    if (!card || card._cleanupBusy) return;
+    const jobId = card.dataset.jobId;
+    card._cleanupBusy = true;
+    button.disabled = true;
+    button.textContent = "正在重试清理…";
+    try {
+      const resp = await fetch("/api/jobs/" + jobId + "/cleanup", { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || ("清理请求失败（HTTP " + resp.status + "）"));
+      button.textContent = "↻ 重试清理剩余文件";
+      await refreshJobs();
+    } catch (err) {
+      showFormMsg("重试清理失败：" + String(err.message || err), false);
+      button.textContent = "↻ 重试清理剩余文件";
+    } finally {
+      card._cleanupBusy = false;
+      button.disabled = false;
+    }
+  }
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") lightbox.classList.remove("open");
   });

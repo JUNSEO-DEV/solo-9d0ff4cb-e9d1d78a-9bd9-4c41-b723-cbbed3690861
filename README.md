@@ -18,6 +18,12 @@
   `{批次名}_缩略样张.png`；
 - 支持中文册名/页名（自然排序认识 `page_2 < page_10` 与 `第一册 < 第二册 < 第十册`），
   Docker 镜像内置 `fonts-noto-cjk`；本地可用环境变量 `PROOFSHEET_FONT` 指定中文字体；
+- **批次一结束就回收工作文件**：独立回收线程删除该批的上传 ZIP、解包目录与缩图，
+  样张 PNG 保留，原预览/下载链接始终可用；其它批次照常提交与渲染。删除前会取消
+  未开工的工位任务并等已开工任务写完，确认不会再有任务读写这些文件后才删；
+- 批次卡片显示回收状态（待回收 / 回收中 / 回收完成 / 清理失败）；删除出错时批次
+  结果与报错保持不变，卡片列出失败原因与剩余文件，值班员可点“重试清理剩余文件”
+  只重试剩余部分；
 - 提供 `Dockerfile` 与 `docker-compose.yml`，一条命令启动。
 
 ## 目录结构
@@ -25,17 +31,19 @@
 ```
 app/
   __init__.py
-  pool.py          # StationPool：两个共用工位的任务队列
+  pool.py          # StationPool：两个共用工位的任务队列（支持取消未开工任务）
   imaging.py       # 安全解包(zip-slip 防护)、自然排序、缩图、样张几何与绘制、字体
-  jobs.py          # Job 状态 + JobManager 批次编排（每批一个编排线程）
+  cleanup.py       # 工作文件删除与剩余清单（尽力而为、可重试，保留样张）
+  jobs.py          # Job 状态 + JobManager 批次编排（每批一个编排线程 + 回收线程）
   server.py        # Flask 路由 / API / 应用工厂（gunicorn 入口 app.server:app）
   templates/index.html
   static/styles.css
-  static/app.js    # 原生 JS：提交、拖拽、轮询、卡片渲染、样张灯箱
+  static/app.js    # 原生 JS：提交、拖拽、轮询、卡片渲染、回收状态与重试、样张灯箱
 tests/
   fixtures.py      # 现场绘制扫描页并打包出 batch_a/batch_b/batch_bad/notazip 夹具
   test_pipeline.py # 排序、工位并行、两批并发、失败隔离、像素级页序核对
-  test_http.py     # Flask test_client：两批同表单、并发 POST、轮询、下载、错误码
+  test_cleanup.py  # 回收：保留样张、等在写任务、失败原因/剩余清单、重试、不阻塞他批
+  test_http.py     # Flask test_client：两批同表单、并发 POST、轮询、下载、回收、错误码
 Dockerfile
 docker-compose.yml
 requirements.txt
@@ -111,10 +119,29 @@ docker compose down
 | `GET` | `/api/jobs` | 全部批次状态（前端轮询） |
 | `GET` | `/api/jobs/<id>` | 单批状态：阶段、计数、册列表、失败页、事件、`sheet_url` |
 | `GET` | `/api/jobs/<id>/sheet` | 预览样张 PNG；加 `?dl=1` 为附件下载（文件名含中文） |
+| `POST` | `/api/jobs/<id>/cleanup` | 值班员重试清理该批剩余工作文件；批次未结束或正在回收时返回 409，否则 202 |
 | `GET` | `/api/health` | `{ok, stations, active, queued, peak_active}` |
 
 批次状态：`processing`（`stage` 为 checking / expanding_batch /
 expanding_volumes / rendering / composing）→ `done` 或 `failed`。
+
+`GET /api/jobs` 与 `GET /api/jobs/<id>` 还返回 `cleanup` 对象：
+
+```json
+{
+  "status": "pending | running | done | failed",
+  "label": "待回收 / 回收中 / 回收完成 / 清理失败",
+  "error": null 或清理失败原因,
+  "remaining": ["thumbs/x.jpg", ...],
+  "deleted_bytes": 123456,
+  "attempts": 1,
+  "waiting_for_tasks": 0,
+  "retryable": true
+}
+```
+
+`cleanup.status` 与批次处理状态相互独立：清理失败不会把 `done` 改成 `failed`，
+原批次报错和失败页清单也保持不变。
 
 ## 自测
 
@@ -129,7 +156,8 @@ ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，�
 ### 本次实际执行过的验证（开发环境 Python 3.11 / Flask 3.0.3 / Pillow 10.4.0）
 
 1. `python -m compileall app tests` 通过；`node --check app/static/app.js` 通过。
-2. 全量 unittest **12 项全部通过**：
+2. 全量 unittest **23 项全部通过**（新增 `tests/test_cleanup.py` 8 项、`test_http.py`
+   3 项回收相关）：
    - 自然排序：`page_1 < page_2 < page_10 < page_100`；中文册名
      `第一册 < 第二册 < 第三册 < 第十册 < 第十一册`；带子目录页名排序；
    - 工位池屏障测试：2 个任务在 2 工位上真正并行（单工位会死锁超时），
@@ -139,23 +167,33 @@ ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，�
    - 失败隔离：`batch_bad` 中 `坏册/broken.png` 报 `OSError: image file is
      truncated`，失败清单含册名与页名，`sheet_path` 不存在；同批好页仍计数；
      并发的 `batch_a` 正常出样张；
-   - 非法 ZIP、空提交、错误扩展名、404、样张 409 等错误路径；
+   - **回收**：两批完成后 `input.zip / outer / volumes / thumbs` 全部删除、
+     `proof_sheet.png` 保留且字节不变；失败批次回收后失败原因与失败页清单原样保留；
+     已报错但工位仍在写文件时回收停在 `running` 且 `waiting_for_tasks>0`，
+     任务写完才删（任务写出的文件也一并回收）；队列中未开工任务被取消、回收后
+     不再写出文件；`chmod` 缩图目录制造删除失败 → 卡片显示 `failed`、原因与
+     剩余清单，解除后重试只清剩余项，`attempts` 递增而批次结果不动；
+     一个批次删除被拖住时另一批仍能提交、渲染、出样张并完成自己的回收；
+   - 非法 ZIP、空提交、错误扩展名、404、样张 409、未结束批次重试 409 等错误路径；
    - Flask test_client：一个 multipart 请求带两批、轮询、下载 PNG 魔数与
-     `Content-Disposition`、两个线程分别 POST 坏/好批次的隔离。
-3. 用 **gunicorn（与 Dockerfile 相同的入口和参数）** 实启服务，`curl` 与
-   `/tmp/proof-e2e/drive.py` 做了真实 HTTP 端到端：
-   - 一次表单提交 `batch_a + batch_b`：分别 5 页 / 3 页全部成功，下载到
-     `sheet_a.png`（134KB）、`sheet_b.png`（93KB），响应头
-     `filename*=UTF-8''batch_a_缩略样张.png` 正确；
-   - 两线程并发提交坏批 + 好批：坏批失败页为 `坏册/broken.png`、取样张 409；
-     好批完成；`/api/health` 记录 `peak_active=2`；
-   - 人工查看生成的两张样张 PNG：中文册名/计数、页名、颜色顺序、版面均正确
-     （初次本地验证时发现粗体册名在“仅有一款常规中文字体”的环境回落 DejaVu
-     出现豆腐块，已修复为粗体候选回退常规 CJK 字体，重启后复验正常；
-     Docker 镜像内置 Noto CJK Bold，不受此问题影响）。
-4. 前端 DOM 冒烟：用 jsdom 加载真实页面与 `app.js`、把 `fetch` 指向运行中的
-   服务，验证卡片渲染、轮询更新、失败页与样张 `<img>` 挂载（见
-   `tests/` 之外的临时脚本，未纳入仓库）。
+     `Content-Disposition`、两个线程分别 POST 坏/好批次的隔离；回收后原样张链接
+     仍预览/下载一致、`POST /cleanup` 幂等。
+3. 用 **gunicorn（与 Dockerfile 相同的入口和参数）** 实启服务，做了真实 HTTP 端到端：
+   - 一次表单提交 `batch_a + batch_b`：出样张后自动回收，`input.zip/outer/
+     volumes/thumbs` 均不存在、`proof_sheet.png` 保留；回收前后预览与下载的
+     PNG 字节完全一致；坏批回收后样张仍 409、失败报错和失败页清单不变；
+   - 人为 `chmod 500` 缩图目录制造删除失败：观察到 `cleanup.status=failed`、
+     `remaining=["thumbs/leftover.jpg"]`、`error` 含 `PermissionError`，批次仍
+     `done` 且样张可下；解除权限后 `POST .../cleanup` → 重试完成、剩余清单清空、
+     样张可下；
+   - **工位仍在写入**：构造“好册 30 张大页 + 后一个册子包 zip-slip 报错”的批次，
+     失败时 30 个缩图任务已派工；回收先进入 `running`、`waiting_for_tasks=30`，
+     等它们结束后才真正删除，批次目录残留为空；期间/之后另一批正常出图；
+   - `/api/health` 记录 `peak_active=2`。
+4. 前端 DOM 冒烟：用 jsdom 加载运行中服务的真实页面与 `app.js`（`fetch` 指向服务），
+   验证卡片渲染出“回收完成”标签、回收后样张区块可见、下载/预览链接正确；
+   注入清理失败数据后验证“失败原因 + 剩余清单 + 重试按钮”渲染，点击重试确实
+   `POST /api/jobs/<id>/cleanup`（临时脚本，未纳入仓库）。
 
 ## 尚未完成 / 已知限制
 
@@ -166,6 +204,11 @@ ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，�
 - 环境中没有 Chromium/Playwright，未做真实浏览器点击与截图；前端经过
   `node --check`、jsdom DOM 冒烟和 API 端到端验证，但拖拽上传、灯箱等交互
   未在真实浏览器中人工点过。
+- 回收在**进程内**进行：进程重启后内存里的批次状态与回收进度丢失，`./data` 下
+  未完成的中间文件不会被自动补收（样张仍在）；回收失败的批次也同理，需要时可在
+  重启后手工清理残留目录。
+- 回收会等待在写任务最多 30 秒；超时则保留文件并把清理标为失败（可重试），
+  不会在未确认安全时强行删除。
 - 任务状态保存在进程内存：容器重启后历史批次卡片不保留（`./data` 里的文件仍在，
   但没有持久化状态索引）；当前为单进程设计，不支持多 worker/多副本。
 - 按需求只处理子 ZIP 内的 **PNG** 页；其它格式（JPEG/TIFF 等）会被忽略，

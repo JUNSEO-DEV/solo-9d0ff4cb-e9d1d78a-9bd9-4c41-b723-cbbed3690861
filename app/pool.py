@@ -63,6 +63,10 @@ class StationPool:
                 if item is None:
                     return
                 future, fn, args, kwargs = item
+                # 已取消（通常是批次失败回收前撤掉未开工的任务）则直接跳过，
+                # 任务函数不会再碰批次工作文件。
+                if not future.set_running_or_notify_cancel():
+                    continue
                 with self._state_lock:
                     self._active += 1
                     if self._active > self.peak_active:
